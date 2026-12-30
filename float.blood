@@ -1,0 +1,105 @@
+namespace bloodrv
+
+// Represent F registers as NaN-boxed bit patterns. Use host floating point
+// for numerical operations. Sticky IEEE flags are not modeled.
+priv fn fp(raw: u64, single: bool) -> f64 {
+    if single { std.f32.from_bits((raw & 0xffffffff).to_u32()).to_f64() }
+    else { std.f64.from_bits(raw) }
+}
+
+priv fn encode_fp(v: f64, single: bool) -> u64 {
+    if single { 0xffffffff00000000 | v.to_f32().to_bits().to_u64() }
+    else { v.to_bits() }
+}
+
+priv fn convert(x: f64, kind: u64, rm: u64) -> u64 {
+    let v = match rm {
+        1 => x.trunc()
+        2 => x.floor()
+        3 => x.ceil()
+        4 => x.round()
+        _ => x.round_ties_even()
+    }
+    if kind == 0 {
+        if v.is_nan() || v >= 2147483648.0 { return 0x7fffffff }
+        if v < -2147483648.0 { return 0xffffffff80000000 }
+        return v.to_i64().cast_unsigned()
+    }
+    if kind == 1 {
+        if v.is_nan() || v >= 4294967296.0 { return BAD }
+        if v < 0.0 { return 0 }
+        return sx(v.to_u64(), 32)
+    }
+    if kind == 2 {
+        if v.is_nan() || v >= 9223372036854775808.0 { return 0x7fffffffffffffff }
+        if v < -9223372036854775808.0 { return 0x8000000000000000 }
+        return v.to_i64().cast_unsigned()
+    }
+    if v.is_nan() || v >= 18446744073709551616.0 { return BAD }
+    if v < 0.0 { return 0 }
+    v.to_u64()
+}
+
+priv fn float_op(mut c: Cpu, i: u64) {
+    let op = i & 127
+    let rd = (i >> 7) & 31
+    let rs = (i >> 15) & 31
+    let rt = (i >> 20) & 31
+    let f = (i >> 12) & 7
+    let mode = if f == 7 { (c.csr[3] >> 5) & 7 } else { f }
+    let single = ((i >> 25) & 1) == 0
+    let a = c.f[rs]
+    let b = c.f[rt]
+    let x = fp(a, single)
+    let y = fp(b, single)
+    let sign = if single { 0x80000000u64 } else { 0x8000000000000000u64 }
+    c.csr[256] = c.csr[256] | 0x8000000000006000
+    if op != 0x53 {
+        let z = fp(c.f[i >> 27], single)
+        let m = if (op & 8) != 0 { -x } else { x }
+        c.f[rd] = encode_fp(m.fma(y, if (op & 4) != 0 { -z } else { z }), single)
+        return
+    }
+    let kind = i >> 27
+    let int_arg = c.x[rs]
+    let result = match kind {
+        0 => x + y
+        1 => x - y
+        2 => x * y
+        3 => x / y
+        4 => {
+            let bits = if f == 0 { b } else { if f == 1 { BAD ^ b } else { a ^ b } }
+            c.f[rd] = (a & (BAD ^ sign)) | (bits & sign)
+            return
+        }
+        5 => if y.is_nan() || (x < y && f == 0) || (x > y && f == 1) { x } else { y }
+        8 => fp(a, !single)
+        11 => x.sqrt()
+        20 => {
+            let yes = if f == 0 { x <= y } else { if f == 1 { x < y } else { x == y } }
+            if rd != 0 { c.x[rd] = bitval(yes) }
+            return
+        }
+        24 => {
+            if rd != 0 { c.x[rd] = convert(x, rt, mode) }
+            return
+        }
+        26 => match rt {
+            0 => sx(int_arg, 32).cast_signed().to_f64()
+            1 => (int_arg & 0xffffffff).to_f64()
+            2 => int_arg.cast_signed().to_f64()
+            _ => int_arg.to_f64()
+        }
+        28 => {
+            if f != 0 { c.fault = 2; return }
+            if rd != 0 { c.x[rd] = if single { sx(a, 32) } else { a } }
+            return
+        }
+        30 => {
+            c.f[rd] = if single { int_arg | 0xffffffff00000000 } else { int_arg }
+            return
+        }
+        _ => { c.fault = 2; return }
+    }
+    c.f[rd] = encode_fp(result, single)
+}

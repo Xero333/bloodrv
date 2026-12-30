@@ -1,0 +1,91 @@
+namespace bloodrv
+
+priv fn imm_op(op: u64, rd: u64, rs: u64, v: u64) -> u64 {
+    op | (rd << 7) | (rs << 15) | ((v & 4095) << 20)
+}
+
+priv fn store_op(op: u64, base: u64, rs: u64, v: u64) -> u64 {
+    op | (base << 15) | (rs << 20) | ((v & 31) << 7) | ((v >> 5) << 25)
+}
+
+// Expand RV64C into the same 32-bit decoder. The caller preserves PC+2.
+priv fn expand(i: u64) -> u64 {
+    let q = i & 3
+    let f = i >> 13
+    let rd = (i >> 7) & 31
+    let rs = (i >> 2) & 31
+    let a = 8 + (rd & 7)
+    let b = 8 + (rs & 7)
+    let top = (i >> 12) & 1
+    let small = rs | (top << 5)
+    let signed = sx(small, 6)
+    if q == 0 {
+        let w = ((i >> 7) & 56) | ((i >> 4) & 4) | ((i << 1) & 64)
+        let d = ((i >> 7) & 56) | ((i << 1) & 192)
+        let n = ((i >> 7) & 48) | ((i >> 1) & 960) | ((i >> 4) & 4) | ((i >> 2) & 8)
+        return match f {
+            0 => if n == 0 { 0 } else { imm_op(19, b, 2, n) }
+            1 => imm_op(0x3007, b, a, d)
+            2 => imm_op(0x2003, b, a, w)
+            3 => imm_op(0x3003, b, a, d)
+            5 => store_op(0x3027, a, b, d)
+            6 => store_op(0x2023, a, b, w)
+            7 => store_op(0x3023, a, b, d)
+            _ => 0
+        }
+    }
+    if q == 1 {
+        if f == 0 { return imm_op(19, rd, rd, signed) }
+        if f == 1 { return imm_op(27, rd, rd, signed) }
+        if f == 2 { return imm_op(19, rd, 0, signed) }
+        if f == 3 {
+            if rd != 2 { return ((signed & 0xfffff) << 12) | (rd << 7) | 55 }
+            let v = (top << 9) | ((i >> 2) & 16) | ((i << 3) & 32) | ((i << 1) & 64) | ((i << 4) & 384)
+            return imm_op(19, 2, 2, sx(v, 10))
+        }
+        if f == 4 {
+            let sub = (i >> 10) & 3
+            if sub == 0 { return imm_op(0x5013, a, a, small) }
+            if sub == 1 { return imm_op(0x5013, a, a, small | 1024) }
+            if sub == 2 { return imm_op(0x7013, a, a, signed) }
+            let op: u64 = match ((i >> 5) & 3) | (top << 2) {
+                0 => 0x40000033
+                1 => 0x4033
+                2 => 0x6033
+                3 => 0x7033
+                4 => 0x4000003b
+                5 => 0x3b
+                _ => 0
+            }
+            return op | (a << 7) | (a << 15) | (b << 20)
+        }
+        if f == 5 {
+            let j = sx((top << 11) | ((i >> 7) & 16) | ((i >> 1) & 768) |
+                ((i << 2) & 1024) | ((i >> 1) & 64) | ((i << 1) & 128) |
+                ((i >> 2) & 14) | ((i << 3) & 32), 12)
+            return 111 | ((j & 2046) << 20) | ((j & 2048) << 9) | (j & 0xff000) | ((j & 0x100000) << 11)
+        }
+        let v = sx((top << 8) | ((i >> 7) & 24) | ((i << 1) & 192) | ((i >> 2) & 6) | ((i << 3) & 32), 9)
+        return 99 | ((f & 1) << 12) | (a << 15) | ((v & 30) << 7) | ((v & 2016) << 20) |
+            ((v & 2048) >> 4) | ((v & 4096) << 19)
+    }
+    if f == 0 { return imm_op(0x1013, rd, rd, small) }
+    if f == 4 {
+        if rs == 0 {
+            if rd == 0 && top == 1 { return 0x100073 }
+            return imm_op(103, top, rd, 0)
+        }
+        return 51 | (rd << 7) | ((top * rd) << 15) | (rs << 20)
+    }
+    let ld = (top << 5) | ((i >> 2) & 24) | ((i << 4) & 448)
+    let sd = ((i >> 7) & 56) | ((i >> 1) & 448)
+    match f {
+        1 => imm_op(0x3007, rd, 2, ld)
+        2 => imm_op(0x2003, rd, 2, (top << 5) | ((i >> 2) & 28) | ((i << 4) & 192))
+        3 => imm_op(0x3003, rd, 2, ld)
+        5 => store_op(0x3027, 2, rs, sd)
+        6 => store_op(0x2023, 2, rs, ((i >> 7) & 60) | ((i >> 1) & 192))
+        7 => store_op(0x3023, 2, rs, sd)
+        _ => 0
+    }
+}

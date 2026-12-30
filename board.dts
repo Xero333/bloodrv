@@ -1,0 +1,57 @@
+/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "bloodrv,virt";
+    model = "BloodRV";
+    chosen {
+        stdout-path = "/soc/serial@10000000";
+        bootargs = "quiet loglevel=2 console=ttyS0,115200 panic=-1";
+        linux,initrd-start = <0 0x90000000>;
+        linux,initrd-end = <0 INIT_END>;
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0 0x80000000 0 0x20000000>;
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <50000000>;
+        cpu@0 {
+            compatible = "riscv";
+            device_type = "cpu";
+            reg = <0>;
+            riscv,isa = "rv64imafdc_zicsr_zifencei";
+            mmu-type = "riscv,sv39";
+            intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+                #address-cells = <0>;
+            };
+        };
+    };
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        plic: interrupt-controller@c000000 {
+            compatible = "riscv,plic0";
+            reg = <0 0xc000000 0 0x400000>;
+            #interrupt-cells = <1>;
+            #address-cells = <0>;
+            interrupt-controller;
+            interrupts-extended = <&intc 9>;
+            riscv,ndev = <31>;
+        };
+        serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0 0x10000000 0 0x100>;
+            clock-frequency = <3686400>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+        };
+    };
+};

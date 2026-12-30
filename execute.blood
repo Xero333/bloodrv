@@ -1,0 +1,151 @@
+namespace bloodrv
+
+priv fn bitval(v: bool) -> u64 { if v { 1 } else { 0 } }
+
+@overflow(wrap)
+priv fn multiply(a: u64, b: u64, f: u64, word: bool) -> u64 {
+    if f == 0 { return a * b }
+    if f <= 3 {
+        let hi = a.mul_hi(b)
+        if f != 3 && a >> 63 != 0 { hi -= b }
+        if f == 1 && b >> 63 != 0 { hi -= a }
+        return hi
+    }
+    let signed = (f & 1) == 0
+    let x = if word { if signed { sx(a, 32) } else { a & 0xffffffff } } else { a }
+    let y = if word { if signed { sx(b, 32) } else { b & 0xffffffff } } else { b }
+    if y == 0 { return if f < 6 { BAD } else { x } }
+    let negx = signed && x >> 63 != 0
+    let negy = signed && y >> 63 != 0
+    let ax = if negx { 0 - x } else { x }
+    let ay = if negy { 0 - y } else { y }
+    if f >= 6 { return if negx { 0 - (ax % ay) } else { ax % ay } }
+    if negx != negy { 0 - (ax / ay) } else { ax / ay }
+}
+
+@overflow(wrap)
+priv fn alu(a: u64, b: u64, f: u64, alt: bool, word: bool) -> u64 {
+    let count = b & (if word { 31u64 } else { 63u64 })
+    match f {
+        0 => if alt { a - b } else { a + b }
+        1 => a << count
+        2 => bitval(a.cast_signed() < b.cast_signed())
+        3 => bitval(a < b)
+        4 => a ^ b
+        5 => {
+            let v = if word { if alt { sx(a, 32) } else { a & 0xffffffff } } else { a }
+            if alt { (v.cast_signed() >> count.to_i64()).cast_unsigned() } else { v >> count }
+        }
+        6 => a | b
+        _ => a & b
+    }
+}
+
+@overflow(wrap)
+priv fn atomic_op(mut c: Cpu, addr: u64, data: u64, op: u64, f: u64) -> u64 needs { Terminal } {
+    if f != 2 && f != 3 { c.fault = 2; return 0 }
+    let size = 1u64 << f
+    if op == 3 {
+        let valid = c.reservation == addr
+        c.reservation = BAD
+        if valid { let _ = mem(mut c, addr, size, 2, data) }
+        return bitval(!valid)
+    }
+    let v = mem(mut c, addr, size, 1, 0)
+    if c.fault != BAD {
+        if op != 2 { c.fault += 2 }
+        return 0
+    }
+    let a = if f == 2 { sx(v, 32) } else { v }
+    let b = if f == 2 { sx(data, 32) } else { data }
+    if op == 2 { c.reservation = addr; return a }
+    let result = match op {
+        0 => a + b
+        1 => b
+        4 => a ^ b
+        8 => a | b
+        12 => a & b
+        16 => if a.cast_signed() < b.cast_signed() { a } else { b }
+        20 => if a.cast_signed() > b.cast_signed() { a } else { b }
+        24 => if a < b { a } else { b }
+        28 => if a > b { a } else { b }
+        _ => { c.fault = 2; return 0 }
+    }
+    let _ = mem(mut c, addr, size, 2, result)
+    a
+}
+
+@overflow(wrap)
+priv fn execute(mut c: Cpu, ins: u64) needs { Terminal } {
+    let op = ins & 127
+    let rd = (ins >> 7) & 31
+    let f = (ins >> 12) & 7
+    let r1 = (ins >> 15) & 31
+    let r2 = (ins >> 20) & 31
+    let a = c.x[r1]
+    let b = c.x[r2]
+    let imm = sx(ins >> 20, 12)
+    let upper = ins >> 25
+    let result = 0u64
+    match op {
+        0x37 => result = sx(ins & 0xfffff000, 32)
+        0x17 => result = c.pc + sx(ins & 0xfffff000, 32)
+        0x6f => {
+            result = c.next
+            c.next = c.pc + sx(((ins >> 20) & 2046) | ((ins >> 9) & 2048) | (ins & 0xff000) | ((ins >> 11) & 0x100000), 21)
+        }
+        0x67 => {
+            if f != 0 { c.fault = 2; return }
+            result = c.next
+            c.next = (a + imm) & 0xfffffffffffffffe
+        }
+        0x63 => {
+            let yes = match f & 6 {
+                0 => a == b
+                4 => a.cast_signed() < b.cast_signed()
+                6 => a < b
+                _ => { c.fault = 2; return }
+            }
+            if yes != ((f & 1) != 0) {
+                c.next = c.pc + sx((rd & 30) | ((ins >> 20) & 2016) | ((rd & 1) << 11) | ((ins >> 19) & 4096), 13)
+            }
+            return
+        }
+        0x03 | 0x07 => {
+            if f == 7 || (op == 7 && f != 2 && f != 3) { c.fault = 2; return }
+            let size = 1u64 << (f & 3)
+            let v = mem(mut c, a + imm, size, 1, 0)
+            if op == 7 {
+                if c.fault == BAD { c.f[rd] = if f == 2 { v | 0xffffffff00000000 } else { v } }
+                return
+            }
+            result = if f < 3 { sx(v, size * 8) } else { v }
+        }
+        0x23 | 0x27 => {
+            if f > 3 || (op == 0x27 && f < 2) { c.fault = 2; return }
+            let value = if op == 0x23 { b } else { c.f[r2] }
+            let _ = mem(mut c, a + sx((upper << 5) | rd, 12), 1u64 << (f & 3), 2, value)
+            return
+        }
+        0x13 | 0x1b | 0x33 | 0x3b => {
+            let reg = (op & 32) != 0
+            let word = (op & 8) != 0
+            if reg && upper != 0 && upper != 1 && !(upper == 32 && (f == 0 || f == 5)) {
+                c.fault = 2
+                return
+            }
+            if reg && upper == 1 { result = multiply(a, b, f, word) }
+            else {
+                let alt = (upper & 32) != 0 && (reg || f == 5)
+                result = alu(a, if reg { b } else { imm }, f, alt, word)
+            }
+            if word { result = sx(result, 32) }
+        }
+        0x2f => result = atomic_op(mut c, a, b, ins >> 27, f)
+        0x0f => return
+        0x73 => result = system_op(mut c, ins, a, f)
+        0x43 | 0x47 | 0x4b | 0x4f | 0x53 => { float_op(mut c, ins); return }
+        _ => c.fault = 2
+    }
+    if rd != 0 && c.fault == BAD { c.x[rd] = result }
+}

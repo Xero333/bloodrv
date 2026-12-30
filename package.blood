@@ -1,0 +1,9 @@
+Package {
+    name: "bloodrv"
+    version: "0.1.0"
+    entry: "bloodrv.main"
+    ffi: Ffi {
+        symbols: ["rv_*"]
+        linux: Link { c_sources: ["terminal.c"] }
+    }
+}

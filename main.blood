@@ -1,0 +1,351 @@
+namespace bloodrv
+
+extern service Terminal {
+    fn begin() = "rv_begin"
+    fn end() = "rv_end"
+    fn input() -> i32 = "rv_input"
+    fn output(ch: u8) = "rv_output"
+}
+
+priv const BASE: u64 = 0x80000000
+priv const SIZE: u64 = 0x20000000
+priv const UART: u64 = 0x10000000
+priv const BAD: u64 = std.u64.MAX
+
+priv struct Cpu {
+    x: Vec<u64>
+    f: Vec<u64>
+    csr: Vec<u64>
+    ram: Vec<u64>
+    tlb: Vec<u64>
+    pc: u64
+    next: u64
+    supervisor: bool
+    ticks: u64
+    timer: u64
+    reservation: u64
+    fault: u64
+    address: u64
+    stopped: bool
+    rx: i32
+    ier: u64
+    lcr: u64
+    mcr: u64
+    scratch: u64
+    tx: bool
+    enabled: bool
+    claimed: bool
+}
+
+priv fn cpu(bytes: u64) -> Cpu {
+    Cpu {
+        x: Vec.filled<u64>(32, 0), f: Vec.filled<u64>(32, 0),
+        csr: Vec.filled<u64>(4096, 0), ram: Vec.filled<u64>(bytes / 8, 0),
+        tlb: Vec.filled<u64>(2048, BAD), pc: BASE + 0x200000, next: 0,
+        supervisor: true, ticks: 0, timer: BAD, reservation: BAD,
+        fault: BAD, address: 0, stopped: false, rx: -1, ier: 0, lcr: 0,
+        mcr: 0, scratch: 0, tx: false, enabled: false, claimed: false
+    }
+}
+
+@overflow(wrap)
+priv fn sx(v: u64, bits: u64) -> u64 {
+    let sign = 1u64 << (bits - 1)
+    ((v & (sign + sign - 1)) ^ sign) - sign
+}
+
+priv fn flush(mut c: Cpu) {
+    for i in 0..1024 { c.tlb[2 * i] = BAD }
+}
+
+// access: 0 fetch, 1 read, 2 write. Cache only successful translations.
+@overflow(wrap)
+priv fn translate(mut c: Cpu, va: u64, access: u64) -> u64 {
+    let satp = c.csr[0x180]
+    if satp == 0 { return va }
+    let status = c.csr[0x100]
+    let tag = (va & 0xfffffffffffff000) | access | (if c.supervisor { 4u64 } else { 0u64 }) | ((status >> 15) & 24)
+    let slot = (((va >> 12) & 255) * 4 + access) * 2
+    if c.tlb[slot] == tag { return c.tlb[slot + 1] | (va & 4095) }
+    if sx(va, 39) != va { return BAD }
+    let table = (satp & 0xfffffffffff) << 12
+    for level in 0..3 {
+        let shift = 30 - level * 9
+        let addr = table + (((va >> shift) & 511) << 3)
+        if addr < BASE || addr >= BASE + c.ram.len() * 8 { return BAD }
+        let idx = (addr - BASE) >> 3
+        let pte = c.ram[idx]
+        if (pte & 1) == 0 || (pte & 6) == 4 || pte >> 54 != 0 { return BAD }
+        table = (pte >> 10) << 12
+        if (pte & 14) == 0 { continue }
+        let user = (pte & 16) != 0
+        if !c.supervisor && !user { return BAD }
+        if c.supervisor && user && (access == 0 || (status & 0x40000) == 0) { return BAD }
+        let required = if access == 0 { 8u64 } else { if access == 1 { 2u64 } else { 4u64 } }
+        if (pte & required) == 0 && !(access == 1 && (status & 0x80000) != 0 && (pte & 8) != 0) { return BAD }
+        let mask = (1u64 << shift) - 1
+        if (table & mask) != 0 { return BAD }
+        c.ram[idx] = pte | (if access == 2 { 192u64 } else { 64u64 })
+        let pa = table | (va & mask)
+        c.tlb[slot] = tag
+        c.tlb[slot + 1] = pa & 0xfffffffffffff000
+        return pa
+    }
+    BAD
+}
+
+priv fn reason(c: Cpu) -> u64 {
+    if c.rx >= 0 && (c.ier & 1) != 0 { return 4 }
+    if c.tx && (c.ier & 2) != 0 { return 2 }
+    1
+}
+
+priv fn device(mut c: Cpu, pa: u64, store: bool, v: u64) -> u64 needs { Terminal } {
+    if pa == 0xc002000 {
+        if store { c.enabled = (v & 1024) != 0 }
+        return if c.enabled { 1024 } else { 0 }
+    }
+    if pa == 0xc200004 {
+        if store { c.claimed = false }
+        else if !c.claimed && c.enabled && reason(c) != 1 {
+            c.claimed = true
+            return 10
+        }
+        return 0
+    }
+    if pa < UART || pa >= UART + 8 { return 0 }
+    let reg = pa - UART
+    if reg < 2 && (c.lcr & 128) != 0 { return 0 }
+    if store {
+        match reg {
+            0 => {
+                Terminal.output((v & 255).to_u8())
+                c.tx = true
+            }
+            1 => {
+                if (c.ier & 2) == 0 { c.tx = true }
+                c.ier = v & 15
+            }
+            3 => c.lcr = v
+            4 => c.mcr = v
+            7 => c.scratch = v
+            _ => {}
+        }
+        return 0
+    }
+    match reg {
+        0 => {
+            let ch = c.rx
+            c.rx = -1
+            if ch < 0 { 0 } else { ch.to_u64() }
+        }
+        1 => c.ier
+        2 => {
+            let id = reason(c)
+            if id == 2 { c.tx = false }
+            id
+        }
+        3 => c.lcr
+        4 => c.mcr
+        5 => if c.rx < 0 { 96 } else { 97 }
+        6 => if (c.mcr & 16) != 0 { (c.mcr & 15) << 4 } else { 176 }
+        7 => c.scratch
+        _ => 0
+    }
+}
+
+@overflow(wrap)
+priv fn mem(mut c: Cpu, va: u64, size: u64, access: u64, v: u64) -> u64 needs { Terminal } {
+    let pa = translate(mut c, va, access)
+    if pa == BAD {
+        c.address = va
+        c.fault = if access == 0 { 12 } else { if access == 1 { 13 } else { 15 } }
+        return 0
+    }
+    let idx = (pa - BASE) >> 3
+    if idx >= c.ram.len() {
+        if (pa >= UART && pa < UART + 8) || (pa >= 0xc000000 && pa < 0xc400000) {
+            return device(mut c, pa, access == 2, v)
+        }
+        c.address = va
+        c.fault = if access == 0 { 1 } else { if access == 1 { 5 } else { 7 } }
+        return 0
+    }
+    if (pa & (size - 1)) != 0 {
+        c.address = va
+        c.fault = if access == 2 { 6 } else { 4 }
+        return 0
+    }
+    let shift = (pa & 7) * 8
+    let mask = BAD >> (64 - size * 8)
+    let old = c.ram[idx]
+    if access == 2 {
+        c.ram[idx] = (old & (BAD ^ (mask << shift))) | ((v & mask) << shift)
+        if c.reservation == va { c.reservation = BAD }
+    }
+    (old >> shift) & mask
+}
+
+priv fn trap(mut c: Cpu, cause: u64, addr: u64) {
+    let s = c.csr[0x100]
+    c.csr[0x100] = (s & 0xfffffffffffffedd) | ((s & 2) << 4) | (if c.supervisor { 256u64 } else { 0u64 })
+    c.csr[0x141] = c.pc
+    c.csr[0x142] = cause
+    c.csr[0x143] = addr
+    c.supervisor = true
+    c.pc = c.csr[0x105] & 0xfffffffffffffffc
+    c.fault = BAD
+    c.reservation = BAD
+}
+
+priv fn sbi(mut c: Cpu) needs { Terminal } {
+    let ext = c.x[17]
+    let id = c.x[16]
+    let arg = c.x[10]
+    c.x[10] = 0
+    if ext == 1 { Terminal.output((arg & 255).to_u8()) }
+    else if ext == 8 || ext == 0x53525354 { c.stopped = true }
+    else if ext == 0 || ext == 0x54494d45 {
+        c.timer = arg
+        c.csr[0x144] = c.csr[0x144] & 0xffffffffffffffdf
+    } else if ext == 16 {
+        c.x[11] = match id {
+            0 => 2
+            1 => 0xff
+            3 => if arg == 0x54494d45 || arg == 0x53525354 { 1 } else { 0 }
+            _ => 0
+        }
+    } else { c.x[10] = BAD - 1 }
+}
+
+priv fn system_op(mut c: Cpu, ins: u64, a: u64, f: u64) -> u64 needs { Terminal } {
+    let n = ins >> 20
+    if f == 0 {
+        if ins == 0x73 {
+            if c.supervisor { sbi(mut c) } else { c.fault = 8 }
+        } else if ins == 0x100073 { c.fault = 3 }
+        else if c.supervisor && ins == 0x10200073 {
+            let s = c.csr[256]
+            c.supervisor = (s & 256) != 0
+            c.csr[256] = (s & 0xfffffffffffffedd) | ((s >> 4) & 2) | 32
+            c.next = c.csr[0x141]
+        } else if c.supervisor && ins >> 25 == 9 { flush(mut c) }
+        else if c.supervisor && ins == 0x10500073 {
+            if c.timer != BAD && c.timer > c.ticks { c.ticks = c.timer }
+        } else { c.fault = 2 }
+        return 0
+    }
+    let src = if f >= 4 { (ins >> 15) & 31 } else { a }
+    let kind = f & 3
+    let write = kind == 1 || ((ins >> 15) & 31) != 0
+    let priv_level = (n >> 8) & 3
+    if priv_level > 1 || (priv_level == 1 && !c.supervisor) || (write && n >= 0xc00) || kind == 0 {
+        c.fault = 2
+        return 0
+    }
+    if n >= 0xc00 && n <= 0xc02 { return c.ticks }
+    if n == 1 || n == 2 {
+        let shift = if n == 2 { 5u64 } else { 0u64 }
+        let mask = if n == 2 { 7u64 } else { 31u64 }
+        let value = (c.csr[3] >> shift) & mask
+        if write {
+            let v = if kind == 1 { src } else { if kind == 2 { value | src } else { value & (BAD ^ src) } }
+            c.csr[3] = (c.csr[3] & (BAD ^ (mask << shift))) | ((v & mask) << shift)
+        }
+        return value
+    }
+    let old = c.csr[n]
+    if write {
+        let v = if kind == 1 { src } else { if kind == 2 { old | src } else { old & (BAD ^ src) } }
+        if n == 0x180 {
+            if v >> 60 != 8 && v != 0 { return old }
+            flush(mut c)
+        }
+        c.csr[n] = v
+    }
+    old
+}
+
+@overflow(wrap)
+priv fn step(mut c: Cpu) needs { Terminal } {
+    c.ticks += 1
+    if c.ticks >= c.timer { c.csr[0x144] = c.csr[0x144] | 32 }
+    if c.enabled && !c.claimed && reason(c) != 1 { c.csr[0x144] = c.csr[0x144] | 512 }
+    else { c.csr[0x144] = c.csr[0x144] & 0xfffffffffffffdff }
+    let pending = c.csr[0x104] & c.csr[0x144]
+    if pending != 0 && (!c.supervisor || (c.csr[256] & 2) != 0) {
+        let cause = if (pending & 512) != 0 { 9u64 } else { if (pending & 2) != 0 { 1u64 } else { 5u64 } }
+        trap(mut c, 0x8000000000000000 | cause, 0)
+        return
+    }
+    let pc = c.pc
+    let lo = mem(mut c, pc, 2, 0, 0)
+    let ins = 0u64
+    if (lo & 3) == 3 {
+        ins = lo | (mem(mut c, pc + 2, 2, 0, 0) << 16)
+        c.next = pc + 4
+    } else {
+        ins = expand(lo)
+        c.next = pc + 2
+    }
+    if c.fault == BAD { execute(mut c, ins) }
+    if c.fault == BAD { c.pc = c.next }
+    else {
+        let cause = c.fault
+        let addr = if cause == 2 { ins } else { if cause == 8 { 0u64 } else { c.address } }
+        trap(mut c, cause, addr)
+    }
+}
+
+priv fn install(mut c: Cpu, offset: u64, data: [u8]) {
+    for i in 0..data.len() {
+        let idx = (offset + i) >> 3
+        c.ram[idx] = c.ram[idx] | (data[i].to_u64() << ((i & 7) * 8))
+    }
+}
+
+priv fn hex(v: u64) -> str { std.text.fmt_hex_u64(v, 16) }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let image = std.sys.Fs.read("build/Image")?
+    let trace = std.sys.Env.var("RV_TRACE").is_some()
+    let verbose = trace || std.sys.Env.var("RV_VERBOSE").is_some()
+    let dtb = std.sys.Fs.read(if verbose { "build/verbose.dtb" } else { "build/board.dtb" })?
+    let init = std.sys.Fs.read("build/init.cpio")?
+    if image.len() < 64 || image.len() > 0x7e00000 || dtb.len() < 40 || dtb.len() > 0x200000 ||
+        init.is_empty() || init.len() > 0x10000000 || image[56] != 82 || image[57] != 83 ||
+        image[58] != 67 || image[59] != 5 {
+        std.sys.Stdio.eprintln("Invalid BloodRV image. Rebuild with make -B image.")
+        return 1
+    }
+    if !verbose { std.sys.Stdio.eprintln("Booting Alpine Linux…") }
+    let c = cpu(SIZE)
+    install(mut c, 0x200000, image)
+    install(mut c, 0x8000000, dtb)
+    install(mut c, 0x10000000, init)
+    c.x[11] = 0x88000000
+    c.csr[256] = 2u64 << 32
+    let count = 0u64
+    let faults = 0u64
+    provide { Terminal } {
+        Terminal.begin()
+        while !c.stopped {
+            if (count & 2047) == 0 && c.rx < 0 {
+                c.rx = Terminal.input()
+                if c.rx == 29 { break }
+            }
+            step(mut c)
+            if trace && c.pc == c.csr[0x105] && c.csr[322] == 2 { std.sys.Stdio.eprintln("illegal: ${hex(c.csr[323])}") }
+            count += 1
+            if trace && (count % 100000000 == 0 || (c.pc == c.csr[0x105] && faults < 30)) {
+                std.sys.Stdio.eprintln("n=$count pc=${hex(c.pc)} epc=${hex(c.csr[321])} cause=${hex(c.csr[322])} val=${hex(c.csr[323])}")
+                faults += 1
+            }
+            if c.pc == 0 { break }
+        }
+        Terminal.end()
+    }
+    if verbose { std.sys.Stdio.eprintln("BloodRV: $count steps") }
+    if c.pc == 0 { return 1 }
+    0
+}

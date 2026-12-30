@@ -1,0 +1,91 @@
+namespace bloodrv
+
+test "mixed RV64C and 32-bit instructions preserve x0 and PC" {
+    let c = cpu(4096)
+    c.pc = BASE
+    // c.li a0,1 then addi a0,a0,-2 then c.nop
+    c.ram[0] = 0x0001ffe505134505
+    provide { Terminal } {
+        step(mut c)
+        assert c.x[10] == 1 && c.pc == BASE + 2
+        step(mut c)
+        assert c.x[10] == BAD && c.pc == BASE + 6
+        step(mut c)
+        assert c.x[0] == 0 && c.pc == BASE + 8
+    }
+}
+
+test "RV64M division and signed high product corners" {
+    assert multiply(9, 0, 4, false) == BAD
+    assert multiply(9, 0, 6, false) == 9
+    assert multiply(0x8000000000000000, BAD, 4, false) == 0x8000000000000000
+    assert multiply(BAD, 2, 1, false) == BAD
+    assert multiply(sx(0xfa, 8), 3, 4, false) == BAD - 1
+}
+
+test "Sv39 checks SUM and updates accessed and dirty bits" {
+    let c = cpu(16384)
+    c.csr[0x180] = 0x8000000000080000
+    c.ram[0] = ((BASE + 4096) >> 2) | 1
+    c.ram[512] = ((BASE + 8192) >> 2) | 1
+    c.ram[1024] = ((BASE + 12288) >> 2) | 23
+    assert translate(mut c, 8, 1) == BAD
+    c.csr[256] = 0x40000
+    assert translate(mut c, 8, 1) == BASE + 12296
+    assert (c.ram[1024] & 192) == 64
+    assert translate(mut c, 8, 2) == BASE + 12296
+    assert (c.ram[1024] & 192) == 192
+    assert translate(mut c, 8, 0) == BAD
+    c.csr[256] = 0
+    assert translate(mut c, 8, 1) == BAD
+}
+
+test "floating point moves and sign injection used by fastfetch" {
+    let c = cpu(4096)
+    c.f[8] = BAD
+    float_op(mut c, 0xf2000453)
+    assert c.f[8] == 0
+    c.f[15] = 0x4000000000000000
+    float_op(mut c, 0x22f78553)
+    assert c.f[10] == c.f[15]
+}
+
+test "LR SC succeeds once per reservation" {
+    let c = cpu(4096)
+    provide { Terminal } {
+        assert atomic_op(mut c, BASE, 0, 2, 3) == 0
+        assert atomic_op(mut c, BASE, 42, 3, 3) == 0
+        assert atomic_op(mut c, BASE, 77, 3, 3) == 1
+        assert c.ram[0] == 42
+    }
+}
+
+test "user ECALL traps into supervisor and SRET restores user privilege" {
+    let c = cpu(4096)
+    c.pc = BASE
+    c.csr[0x105] = BASE + 8
+    c.supervisor = false
+    c.ram[0] = 0x73
+    c.ram[1] = 0x10200073
+    provide { Terminal } {
+        step(mut c)
+        assert c.supervisor && c.pc == BASE + 8
+        assert c.csr[0x142] == 8 && c.csr[0x141] == BASE
+        c.csr[0x141] += 4
+        step(mut c)
+        assert !c.supervisor && c.pc == BASE + 4
+    }
+}
+
+test "an instruction straddling a page faults on its second half" {
+    let c = cpu(16384)
+    c.pc = 4094
+    c.csr[0x180] = 0x8000000000080000
+    c.ram[0] = ((BASE + 4096) >> 2) | 1
+    c.ram[512] = ((BASE + 8192) >> 2) | 1
+    c.ram[1024] = ((BASE + 12288) >> 2) | 11
+    c.ram[2047] = 0x0513000000000000
+    provide { Terminal } { step(mut c) }
+    assert c.csr[0x141] == 4094
+    assert c.csr[0x142] == 12 && c.csr[0x143] == 4096
+}
